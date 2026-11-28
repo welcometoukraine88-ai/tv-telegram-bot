@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -22,6 +23,7 @@ OKX_PASSPHRASE = os.getenv("OKX_PASSPHRASE", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
+daily_report_lock = asyncio.Lock()
 last_daily_report_kyiv_date: Optional[str] = None
 recent_bot_entries_ms: list[int] = []
 
@@ -288,7 +290,6 @@ async def close_opposite_position(
     opposite_side: str,
     pos_row: dict,
 ) -> dict:
-    # opposite_side: "LONG" или "SHORT" — какую встречную позицию закрываем
     contracts = abs(_safe_float(pos_row.get("pos"), 0.0))
     if contracts <= 0:
         return {}
@@ -408,27 +409,61 @@ async def _fetch_open_positions_24h(client: httpx.AsyncClient, cutoff_ms: int) -
 
 
 async def _fetch_bills_pnl_24h(client: httpx.AsyncClient, cutoff_ms: int) -> Optional[float]:
-    req_path = "/api/v5/account/bills?instType=SWAP&limit=100"
-    r = await client.get(
-        f"{OKX_BASE_URL}{req_path}",
-        headers=okx_headers("GET", req_path, ""),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
-    if res.get("code") != "0":
-        return None
-
     total = 0.0
     matched = False
-    for row in res.get("data", []):
-        ts_ms = int(_safe_float(row.get("ts"), 0))
-        if ts_ms < cutoff_ms:
-            continue
-        pnl_val = _safe_float(row.get("pnl"), 0.0)
-        fee_val = _safe_float(row.get("fee"), 0.0)
-        total += pnl_val + fee_val
-        matched = True
+    after_id: Optional[str] = None
+    seen_ids: set[str] = set()
+
+    for _ in range(20):
+        req_path = "/api/v5/account/bills?instType=SWAP&limit=100"
+        if after_id:
+            req_path += f"&after={after_id}"
+
+        r = await client.get(
+            f"{OKX_BASE_URL}{req_path}",
+            headers=okx_headers("GET", req_path, ""),
+            timeout=10.0,
+        )
+        r.raise_for_status()
+        res = r.json()
+        if res.get("code") != "0":
+            return total if matched else None
+
+        rows = res.get("data", [])
+        if not rows:
+            break
+
+        oldest_in_page = cutoff_ms + 1
+        reached_older_than_cutoff = False
+
+        for row in rows:
+            bill_id = str(row.get("billId") or "")
+            ts_ms = int(_safe_float(row.get("ts"), 0))
+            if ts_ms > 0 and ts_ms < oldest_in_page:
+                oldest_in_page = ts_ms
+
+            if ts_ms < cutoff_ms:
+                reached_older_than_cutoff = True
+                continue
+
+            dedup_key = bill_id or json.dumps(row, sort_keys=True, separators=(",", ":"))
+            if dedup_key in seen_ids:
+                continue
+            seen_ids.add(dedup_key)
+
+            pnl_val = _safe_float(row.get("pnl"), 0.0)
+            fee_val = _safe_float(row.get("fee"), 0.0)
+            funding_val = _safe_float(row.get("fundingFee"), _safe_float(row.get("funding"), 0.0))
+            total += pnl_val + fee_val + funding_val
+            matched = True
+
+        if reached_older_than_cutoff or len(rows) < 100:
+            break
+
+        next_after = str(rows[-1].get("billId") or "").strip()
+        if not next_after or next_after == after_id:
+            break
+        after_id = next_after
 
     return total if matched else 0.0
 
@@ -441,55 +476,57 @@ async def maybe_send_daily_report_kyiv(client: httpx.AsyncClient) -> None:
         return
 
     today_str = now_kyiv.strftime("%Y-%m-%d")
-    if last_daily_report_kyiv_date == today_str:
-        return
 
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    cutoff_ms = now_ms - 24 * 60 * 60 * 1000
-    recent_bot_entries_ms = [ts for ts in recent_bot_entries_ms if ts >= cutoff_ms]
+    async with daily_report_lock:
+        if last_daily_report_kyiv_date == today_str:
+            return
 
-    closed_rows = await _fetch_positions_history_24h(client, cutoff_ms)
-    open_now_24h = await _fetch_open_positions_24h(client, cutoff_ms)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        cutoff_ms = now_ms - 24 * 60 * 60 * 1000
+        recent_bot_entries_ms = [ts for ts in recent_bot_entries_ms if ts >= cutoff_ms]
 
-    opened_from_closed_24h = sum(
-        1 for row in closed_rows if int(_safe_float(row.get("cTime"), 0)) >= cutoff_ms
-    )
-    opened_count = max(
-        len(recent_bot_entries_ms),
-        len(open_now_24h) + opened_from_closed_24h,
-    )
+        closed_rows = await _fetch_positions_history_24h(client, cutoff_ms)
+        open_now_24h = await _fetch_open_positions_24h(client, cutoff_ms)
 
-    tp_count = 0
-    sl_count = 0
-    other_count = 0
-    closed_realized_sum = 0.0
+        opened_from_closed_24h = sum(
+            1 for row in closed_rows if int(_safe_float(row.get("cTime"), 0)) >= cutoff_ms
+        )
+        opened_count = max(
+            len(recent_bot_entries_ms),
+            len(open_now_24h) + opened_from_closed_24h,
+        )
 
-    for row in closed_rows:
-        outcome = _classify_closed_position_outcome(row)
-        if outcome == "TP":
-            tp_count += 1
-        elif outcome == "SL":
-            sl_count += 1
-        else:
-            other_count += 1
-        closed_realized_sum += _safe_float(row.get("realizedPnl"), _safe_float(row.get("pnl"), 0.0))
+        tp_count = 0
+        sl_count = 0
+        other_count = 0
+        closed_realized_sum = 0.0
 
-    bills_pnl = await _fetch_bills_pnl_24h(client, cutoff_ms)
-    total_pnl = bills_pnl if bills_pnl is not None else closed_realized_sum
+        for row in closed_rows:
+            outcome = _classify_closed_position_outcome(row)
+            if outcome == "TP":
+                tp_count += 1
+            elif outcome == "SL":
+                sl_count += 1
+            else:
+                other_count += 1
+            closed_realized_sum += _safe_float(row.get("realizedPnl"), _safe_float(row.get("pnl"), 0.0))
 
-    sign_pnl = "+" if total_pnl >= 0 else ""
-    lines = [
-        f"📊 Отчёт за 24ч ({today_str}, Киев)",
-        f"Открыто позиций: {opened_count}",
-        f"Закрыто позиций: {len(closed_rows)}",
-        f"TP: {tp_count} | SL: {sl_count}",
-    ]
-    if other_count > 0:
-        lines.append(f"Прочие закрытия: {other_count}")
-    lines.append(f"Итоговый PnL (с комиссиями и фандингом): {sign_pnl}{total_pnl:.4f} USDT")
+        bills_pnl = await _fetch_bills_pnl_24h(client, cutoff_ms)
+        total_pnl = bills_pnl if bills_pnl is not None else closed_realized_sum
 
-    await send_tg_message(client, "\n".join(lines))
-    last_daily_report_kyiv_date = today_str
+        sign_pnl = "+" if total_pnl >= 0 else ""
+        lines = [
+            f"📊 Отчёт за 24ч ({today_str}, Киев)",
+            f"Открыто позиций: {opened_count}",
+            f"Закрыто позиций: {len(closed_rows)}",
+            f"TP: {tp_count} | SL: {sl_count}",
+        ]
+        if other_count > 0:
+            lines.append(f"Прочие закрытия: {other_count}")
+        lines.append(f"Итоговый PnL (с комиссиями и фандингом): {sign_pnl}{total_pnl:.4f} USDT")
+
+        await send_tg_message(client, "\n".join(lines))
+        last_daily_report_kyiv_date = today_str
 
 
 app = FastAPI(title="OKX Cross Webhook")
@@ -508,7 +545,7 @@ async def webhook(request: Request):
         sig = parse_signal_payload(raw_text)
         margin = get_margin_usdt()
         inst_id = normalize_inst_id(sig["coin"])
-        target_side = sig["side"]  # "LONG" или "SHORT"
+        target_side = sig["side"]
         opposite_side = "SHORT" if target_side == "LONG" else "LONG"
 
         async with httpx.AsyncClient() as client:
