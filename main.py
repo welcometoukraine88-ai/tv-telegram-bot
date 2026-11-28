@@ -150,6 +150,15 @@ def format_by_tick(price: float, tick_str: str) -> str:
     return f"{val:.{decimals}f}"
 
 
+def _safe_float(val: object, default: float = 0.0) -> float:
+    if val in (None, ""):
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
 async def send_tg_message(client: httpx.AsyncClient, text: str) -> None:
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
@@ -205,6 +214,105 @@ async def set_max_cross_leverage(client: httpx.AsyncClient, inst_id: str, max_in
     raise HTTPException(status_code=400, detail=f"Could not set cross leverage for {inst_id}")
 
 
+async def get_open_position_for_side(
+    client: httpx.AsyncClient,
+    inst_id: str,
+    pos_side: str,
+) -> Optional[dict]:
+    req_path = f"/api/v5/account/positions?instType=SWAP&instId={inst_id}"
+    r = await client.get(
+        f"{OKX_BASE_URL}{req_path}",
+        headers=okx_headers("GET", req_path, ""),
+        timeout=10.0,
+    )
+    r.raise_for_status()
+    res = r.json()
+    if res.get("code") != "0":
+        raise HTTPException(status_code=400, detail=f"positions lookup failed: {res}")
+
+    target_side = pos_side.lower()
+    for pos in res.get("data", []):
+        p_side = str(pos.get("posSide") or "").lower()
+        p_sz = abs(_safe_float(pos.get("pos"), 0.0))
+        if p_side == target_side and p_sz > 0:
+            return pos
+    return None
+
+
+async def cancel_pending_algos_for_side(
+    client: httpx.AsyncClient,
+    inst_id: str,
+    pos_side: str,
+) -> None:
+    req_path = f"/api/v5/trade/orders-algo-pending?instType=SWAP&instId={inst_id}"
+    r = await client.get(
+        f"{OKX_BASE_URL}{req_path}",
+        headers=okx_headers("GET", req_path, ""),
+        timeout=10.0,
+    )
+    r.raise_for_status()
+    res = r.json()
+    if res.get("code") != "0":
+        return
+
+    target_side = pos_side.lower()
+    to_cancel = []
+    for algo in res.get("data", []):
+        algo_pos_side = str(algo.get("posSide") or "").lower()
+        algo_id = algo.get("algoId")
+        if algo_id and (not algo_pos_side or algo_pos_side == target_side):
+            to_cancel.append({"algoId": str(algo_id), "instId": inst_id})
+
+    if not to_cancel:
+        return
+
+    cancel_path = "/api/v5/trade/cancel-algos"
+    for chunk_start in range(0, len(to_cancel), 10):
+        chunk = to_cancel[chunk_start : chunk_start + 10]
+        body_str = json.dumps(chunk, separators=(",", ":"))
+        cr = await client.post(
+            f"{OKX_BASE_URL}{cancel_path}",
+            content=body_str,
+            headers=okx_headers("POST", cancel_path, body_str),
+            timeout=10.0,
+        )
+        if cr.status_code < 400:
+            cres = cr.json()
+            if cres.get("code") != "0":
+                print(f"[CANCEL ALGO WARN] {cres}")
+
+
+async def close_opposite_position(
+    client: httpx.AsyncClient,
+    inst_id: str,
+    opposite_side: str,
+    pos_row: dict,
+) -> dict:
+    # opposite_side: "LONG" или "SHORT" — какую встречную позицию закрываем
+    contracts = abs(_safe_float(pos_row.get("pos"), 0.0))
+    if contracts <= 0:
+        return {}
+
+    req_path = "/api/v5/trade/close-position"
+    body_obj = {
+        "instId": inst_id,
+        "mgnMode": "cross",
+        "posSide": "long" if opposite_side == "LONG" else "short",
+    }
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+    r = await client.post(
+        f"{OKX_BASE_URL}{req_path}",
+        content=body_str,
+        headers=okx_headers("POST", req_path, body_str),
+        timeout=10.0,
+    )
+    r.raise_for_status()
+    res = r.json()
+    if res.get("code") != "0":
+        raise HTTPException(status_code=400, detail=f"Close opposite position failed: {res}")
+    return res
+
+
 async def place_cross_order_with_tpsl(
     client: httpx.AsyncClient,
     inst_id: str,
@@ -246,18 +354,7 @@ async def place_cross_order_with_tpsl(
     return res
 
 
-def _safe_float(val: object, default: float = 0.0) -> float:
-    if val in (None, ""):
-        return default
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return default
-
-
 def _classify_closed_position_outcome(item: dict) -> str:
-    # На OKX в positions-history есть поля по ценам/PnL; если явного тега нет,
-    # смотрим знак реализованного PnL и движение средней цены позиции
     realized = _safe_float(item.get("realizedPnl"), _safe_float(item.get("pnl"), 0.0))
     open_avg = _safe_float(item.get("openAvgPx"), 0.0)
     close_avg = _safe_float(item.get("closeAvgPx"), _safe_float(item.get("avgPx"), 0.0))
@@ -328,7 +425,6 @@ async def _fetch_bills_pnl_24h(client: httpx.AsyncClient, cutoff_ms: int) -> Opt
         ts_ms = int(_safe_float(row.get("ts"), 0))
         if ts_ms < cutoff_ms:
             continue
-        # В bills OKX для SWAP учитываются pnl, fee (обычно отрицательное число) и фандинг
         pnl_val = _safe_float(row.get("pnl"), 0.0)
         fee_val = _safe_float(row.get("fee"), 0.0)
         total += pnl_val + fee_val
@@ -341,7 +437,6 @@ async def maybe_send_daily_report_kyiv(client: httpx.AsyncClient) -> None:
     global last_daily_report_kyiv_date, recent_bot_entries_ms
 
     now_kyiv = datetime.now(KYIV_TZ)
-    # Окно с 22:00 до 23:00 по Киеву (включительно 22:00..22:59)
     if now_kyiv.hour != 22:
         return
 
@@ -413,6 +508,8 @@ async def webhook(request: Request):
         sig = parse_signal_payload(raw_text)
         margin = get_margin_usdt()
         inst_id = normalize_inst_id(sig["coin"])
+        target_side = sig["side"]  # "LONG" или "SHORT"
+        opposite_side = "SHORT" if target_side == "LONG" else "LONG"
 
         async with httpx.AsyncClient() as client:
             inst = await get_instrument_info(client, inst_id)
@@ -442,10 +539,21 @@ async def webhook(request: Request):
             tp_str = format_by_tick(sig["tp"], tick_sz)
             sl_str = format_by_tick(sig["sl"], tick_sz)
 
+            existing_same = await get_open_position_for_side(client, inst_id, target_side)
+            existing_opposite = await get_open_position_for_side(client, inst_id, opposite_side)
+
+            is_reversal = existing_opposite is not None
+
+            if is_reversal and existing_opposite is not None:
+                await cancel_pending_algos_for_side(client, inst_id, opposite_side)
+                await close_opposite_position(client, inst_id, opposite_side, existing_opposite)
+            elif existing_same is not None:
+                await cancel_pending_algos_for_side(client, inst_id, target_side)
+
             order_res = await place_cross_order_with_tpsl(
                 client=client,
                 inst_id=inst_id,
-                side=sig["side"],
+                side=target_side,
                 sz_str=sz_str,
                 tp_str=tp_str,
                 sl_str=sl_str,
@@ -453,9 +561,10 @@ async def webhook(request: Request):
 
             recent_bot_entries_ms.append(int(datetime.now(timezone.utc).timestamp() * 1000))
 
-            dot = "🟢" if sig["side"] == "LONG" else "🔴"
+            dot = "🟢" if target_side == "LONG" else "🔴"
+            header = f"{dot} Вход: {target_side} | 🔄 ПЕРЕВОРОТ" if is_reversal else f"{dot} Вход: {target_side}"
             open_msg = (
-                f"{dot} Вход: {sig['side']}\n"
+                f"{header}\n"
                 f"Монета: {inst_id}\n"
                 f"Маржа: {margin:.2f} USDT | Плечо: {applied_lev}x\n"
                 f"Вход: {entry_str} | TP: {tp_str} | SL: {sl_str}"
@@ -470,7 +579,8 @@ async def webhook(request: Request):
         return {
             "status": "ok",
             "instId": inst_id,
-            "side": sig["side"],
+            "side": target_side,
+            "reversal": is_reversal,
             "entry": entry_str,
             "margin_usdt": margin,
             "leverage": applied_lev,
