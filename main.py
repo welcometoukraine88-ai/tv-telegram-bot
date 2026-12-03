@@ -29,7 +29,7 @@ recent_bot_entries_ms: list[int] = []
 
 
 def get_margin_usdt() -> float:
-    val = float(os.getenv("MARGIN_USDT", "2"))
+    val = float(os.getenv("MARGIN_USDT", "1"))
     if val <= 0:
         raise ValueError("MARGIN_USDT must be > 0")
     return val
