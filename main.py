@@ -26,6 +26,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 daily_report_lock = asyncio.Lock()
 last_daily_report_kyiv_date: Optional[str] = None
 recent_bot_entries_ms: list[int] = []
+okx_request_semaphore = asyncio.Semaphore(4)
 
 
 def get_margin_usdt() -> float:
@@ -58,6 +59,67 @@ def okx_headers(method: str, request_path: str, body: str = "") -> dict[str, str
         "OK-ACCESS-PASSPHRASE": OKX_PASSPHRASE,
         "Content-Type": "application/json",
     }
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    if val in (None, ""):
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+async def okx_request_json(
+    client: httpx.AsyncClient,
+    method: str,
+    path: str,
+    body_str: str = "",
+    private: bool = True,
+    max_retries: int = 3,
+) -> dict:
+    method_u = method.upper()
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        headers = okx_headers(method_u, path, body_str) if private else {"Content-Type": "application/json"}
+        try:
+            async with okx_request_semaphore:
+                if method_u == "GET":
+                    r = await client.get(f"{OKX_BASE_URL}{path}", headers=headers, timeout=12.0)
+                else:
+                    r = await client.post(
+                        f"{OKX_BASE_URL}{path}",
+                        content=body_str,
+                        headers=headers,
+                        timeout=12.0,
+                    )
+
+            if r.status_code == 429 and attempt < max_retries:
+                retry_after = _safe_float(r.headers.get("Retry-After"), 0.0)
+                delay = max(retry_after, 0.35 * (2 ** attempt))
+                print(f"[OKX 429 RETRY] {method_u} {path} attempt={attempt + 1} sleep={delay:.2f}s")
+                await asyncio.sleep(delay)
+                continue
+
+            r.raise_for_status()
+            return r.json()
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if exc.response.status_code == 429 and attempt < max_retries:
+                await asyncio.sleep(0.35 * (2 ** attempt))
+                continue
+            raise
+        except httpx.RequestError as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                await asyncio.sleep(0.3 * (attempt + 1))
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"OKX request failed: {method_u} {path}")
 
 
 def normalize_inst_id(raw_coin: str) -> str:
@@ -199,15 +261,6 @@ def format_by_tick(price: float, tick_str: str) -> str:
     return f"{val:.{decimals}f}"
 
 
-def _safe_float(val: object, default: float = 0.0) -> float:
-    if val in (None, ""):
-        return default
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return default
-
-
 async def send_tg_message(client: httpx.AsyncClient, text: str) -> None:
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
@@ -222,9 +275,7 @@ async def send_tg_message(client: httpx.AsyncClient, text: str) -> None:
 
 async def get_instrument_info(client: httpx.AsyncClient, inst_id: str) -> dict:
     path = f"/api/v5/public/instruments?instType=SWAP&instId={inst_id}"
-    r = await client.get(f"{OKX_BASE_URL}{path}", timeout=10.0)
-    r.raise_for_status()
-    data = r.json()
+    data = await okx_request_json(client, "GET", path, private=False)
     if data.get("code") != "0" or not data.get("data"):
         raise HTTPException(status_code=400, detail=f"Instrument not found: {inst_id} ({data})")
     return data["data"][0]
@@ -232,9 +283,7 @@ async def get_instrument_info(client: httpx.AsyncClient, inst_id: str) -> dict:
 
 async def get_last_price(client: httpx.AsyncClient, inst_id: str) -> float:
     path = f"/api/v5/market/ticker?instId={inst_id}"
-    r = await client.get(f"{OKX_BASE_URL}{path}", timeout=10.0)
-    r.raise_for_status()
-    data = r.json()
+    data = await okx_request_json(client, "GET", path, private=False)
     if data.get("code") != "0" or not data.get("data"):
         raise HTTPException(status_code=400, detail=f"Ticker error: {inst_id} ({data})")
     return float(data["data"][0]["last"])
@@ -247,14 +296,7 @@ async def set_max_cross_leverage(client: httpx.AsyncClient, inst_id: str, max_in
             {"instId": inst_id, "lever": str(lev), "mgnMode": "cross"},
             separators=(",", ":"),
         )
-        r = await client.post(
-            f"{OKX_BASE_URL}{req_path}",
-            content=body_str,
-            headers=okx_headers("POST", req_path, body_str),
-            timeout=10.0,
-        )
-        r.raise_for_status()
-        res = r.json()
+        res = await okx_request_json(client, "POST", req_path, body_str=body_str, private=True)
         if res.get("code") == "0":
             return lev
         msg = str(res.get("msg", "")).lower()
@@ -263,40 +305,22 @@ async def set_max_cross_leverage(client: httpx.AsyncClient, inst_id: str, max_in
     raise HTTPException(status_code=400, detail=f"Could not set cross leverage for {inst_id}")
 
 
-async def get_open_position_for_side(
+async def get_open_positions_map(
     client: httpx.AsyncClient,
     inst_id: str,
-    pos_side: str,
-) -> Optional[dict]:
+) -> dict[str, dict]:
     req_path = f"/api/v5/account/positions?instType=SWAP&instId={inst_id}"
-    r = await client.get(
-        f"{OKX_BASE_URL}{req_path}",
-        headers=okx_headers("GET", req_path, ""),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
+    res = await okx_request_json(client, "GET", req_path, private=True)
     if res.get("code") != "0":
         raise HTTPException(status_code=400, detail=f"positions lookup failed: {res}")
 
-    target_side = pos_side.lower()
+    found: dict[str, dict] = {}
     for pos in res.get("data", []):
-        p_side = str(pos.get("posSide") or "").lower()
+        p_side = str(pos.get("posSide") or "").upper()
         p_sz = abs(_safe_float(pos.get("pos"), 0.0))
-        if p_side == target_side and p_sz > 0:
-            return pos
-    return None
-
-
-async def get_any_open_position(
-    client: httpx.AsyncClient,
-    inst_id: str,
-) -> Optional[tuple[str, dict]]:
-    for candidate_side in ("LONG", "SHORT"):
-        pos = await get_open_position_for_side(client, inst_id, candidate_side)
-        if pos is not None:
-            return candidate_side, pos
-    return None
+        if p_side in ("LONG", "SHORT") and p_sz > 0:
+            found[p_side] = pos
+    return found
 
 
 async def cancel_pending_algos_for_side(
@@ -305,14 +329,14 @@ async def cancel_pending_algos_for_side(
     pos_side: Optional[str],
 ) -> None:
     req_path = f"/api/v5/trade/orders-algo-pending?instType=SWAP&instId={inst_id}"
-    r = await client.get(
-        f"{OKX_BASE_URL}{req_path}",
-        headers=okx_headers("GET", req_path, ""),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
+    try:
+        res = await okx_request_json(client, "GET", req_path, private=True)
+    except Exception as exc:
+        print(f"[ALGO PENDING WARN] {inst_id}: {type(exc).__name__}: {exc}")
+        return
+
     if res.get("code") != "0":
+        print(f"[ALGO PENDING CODE WARN] {inst_id}: {res}")
         return
 
     target_side = pos_side.lower() if pos_side else None
@@ -330,16 +354,12 @@ async def cancel_pending_algos_for_side(
     for chunk_start in range(0, len(to_cancel), 10):
         chunk = to_cancel[chunk_start : chunk_start + 10]
         body_str = json.dumps(chunk, separators=(",", ":"))
-        cr = await client.post(
-            f"{OKX_BASE_URL}{cancel_path}",
-            content=body_str,
-            headers=okx_headers("POST", cancel_path, body_str),
-            timeout=10.0,
-        )
-        if cr.status_code < 400:
-            cres = cr.json()
+        try:
+            cres = await okx_request_json(client, "POST", cancel_path, body_str=body_str, private=True)
             if cres.get("code") != "0":
                 print(f"[CANCEL ALGO WARN] {cres}")
+        except Exception as exc:
+            print(f"[CANCEL ALGO EXC] {inst_id}: {type(exc).__name__}: {exc}")
 
 
 async def close_position_for_side(
@@ -359,14 +379,7 @@ async def close_position_for_side(
         "posSide": "long" if side == "LONG" else "short",
     }
     body_str = json.dumps(body_obj, separators=(",", ":"))
-    r = await client.post(
-        f"{OKX_BASE_URL}{req_path}",
-        content=body_str,
-        headers=okx_headers("POST", req_path, body_str),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
+    res = await okx_request_json(client, "POST", req_path, body_str=body_str, private=True)
     if res.get("code") != "0":
         raise HTTPException(status_code=400, detail=f"Close position failed: {res}")
     return res
@@ -400,14 +413,7 @@ async def place_cross_order_with_tpsl(
         ],
     }
     body_str = json.dumps(body_obj, separators=(",", ":"))
-    r = await client.post(
-        f"{OKX_BASE_URL}{req_path}",
-        content=body_str,
-        headers=okx_headers("POST", req_path, body_str),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
+    res = await okx_request_json(client, "POST", req_path, body_str=body_str, private=True)
     if res.get("code") != "0":
         raise HTTPException(status_code=400, detail=f"Order failed: {res}")
     return res
@@ -434,13 +440,7 @@ def _classify_closed_position_outcome(item: dict) -> str:
 
 async def _fetch_positions_history_24h(client: httpx.AsyncClient, cutoff_ms: int) -> list[dict]:
     req_path = "/api/v5/account/positions-history?instType=SWAP&limit=100"
-    r = await client.get(
-        f"{OKX_BASE_URL}{req_path}",
-        headers=okx_headers("GET", req_path, ""),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
+    res = await okx_request_json(client, "GET", req_path, private=True)
     if res.get("code") != "0":
         raise RuntimeError(f"positions-history error: {res}")
     return [row for row in res.get("data", []) if int(_safe_float(row.get("uTime"), 0)) >= cutoff_ms]
@@ -448,13 +448,7 @@ async def _fetch_positions_history_24h(client: httpx.AsyncClient, cutoff_ms: int
 
 async def _fetch_open_positions_24h(client: httpx.AsyncClient, cutoff_ms: int) -> list[dict]:
     req_path = "/api/v5/account/positions?instType=SWAP"
-    r = await client.get(
-        f"{OKX_BASE_URL}{req_path}",
-        headers=okx_headers("GET", req_path, ""),
-        timeout=10.0,
-    )
-    r.raise_for_status()
-    res = r.json()
+    res = await okx_request_json(client, "GET", req_path, private=True)
     if res.get("code") != "0":
         raise RuntimeError(f"positions error: {res}")
     opened = []
@@ -477,13 +471,7 @@ async def _fetch_bills_pnl_24h(client: httpx.AsyncClient, cutoff_ms: int) -> Opt
         if after_id:
             req_path += f"&after={after_id}"
 
-        r = await client.get(
-            f"{OKX_BASE_URL}{req_path}",
-            headers=okx_headers("GET", req_path, ""),
-            timeout=10.0,
-        )
-        r.raise_for_status()
-        res = r.json()
+        res = await okx_request_json(client, "GET", req_path, private=True)
         if res.get("code") != "0":
             return total if matched else None
 
@@ -606,15 +594,15 @@ async def webhook(request: Request):
         async with httpx.AsyncClient() as client:
             if sig["event"] == "EXIT":
                 target_side = sig["side"]
+                positions_map = await get_open_positions_map(client, inst_id)
+
                 open_pos: Optional[dict] = None
                 resolved_side: Optional[str] = target_side
 
                 if target_side is not None:
-                    open_pos = await get_open_position_for_side(client, inst_id, target_side)
-                else:
-                    found = await get_any_open_position(client, inst_id)
-                    if found is not None:
-                        resolved_side, open_pos = found
+                    open_pos = positions_map.get(target_side)
+                elif positions_map:
+                    resolved_side, open_pos = next(iter(positions_map.items()))
 
                 await cancel_pending_algos_for_side(client, inst_id, resolved_side)
 
@@ -679,8 +667,9 @@ async def webhook(request: Request):
             tp_str = format_by_tick(sig["tp"], tick_sz)
             sl_str = format_by_tick(sig["sl"], tick_sz)
 
-            existing_same = await get_open_position_for_side(client, inst_id, target_side)
-            existing_opposite = await get_open_position_for_side(client, inst_id, opposite_side)
+            positions_map = await get_open_positions_map(client, inst_id)
+            existing_same = positions_map.get(target_side)
+            existing_opposite = positions_map.get(opposite_side)
 
             is_reversal = existing_opposite is not None
 
