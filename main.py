@@ -76,6 +76,18 @@ def normalize_inst_id(raw_coin: str) -> str:
     return f"{c}-USDT-SWAP"
 
 
+def _parse_optional_price(raw_val: object) -> Optional[float]:
+    if raw_val is None:
+        return None
+    s = str(raw_val).strip()
+    if not s or s.upper() in ("NA", "NONE", "NULL", "-"):
+        return None
+    cleaned_num = re.sub(r"[^0-9.]", "", s)
+    if not cleaned_num or cleaned_num == ".":
+        return None
+    return float(cleaned_num)
+
+
 def parse_signal_payload(raw_text: str) -> dict:
     cleaned = raw_text.strip().strip('"').strip("'").strip()
     cleaned_flat = re.sub(r"[\r\n]+", " ", cleaned).strip()
@@ -90,42 +102,77 @@ def parse_signal_payload(raw_text: str) -> dict:
             k, v = part.split(":", 1)
             kv[k.strip().upper()] = v.strip().strip('"').strip("'")
 
+    event_raw = (kv.get("EVENT") or kv.get("ACTION") or "").strip().upper()
     coin = kv.get("COIN") or kv.get("SYMBOL") or kv.get("TICKER")
-    side_raw = (kv.get("SIDE") or kv.get("DIRECTION") or "").upper()
+    side_raw = (kv.get("SIDE") or kv.get("DIRECTION") or "").strip().upper()
+    reason = (kv.get("REASON") or "").strip().upper()
+    tf = (kv.get("TF") or "").strip()
     tp_raw = kv.get("TP")
     sl_raw = kv.get("SL")
 
-    if not (coin and side_raw and tp_raw and sl_raw) and cleaned.startswith("{"):
+    if not coin and cleaned.startswith("{"):
         try:
             data = json.loads(cleaned)
+            if not event_raw:
+                event_raw = str(data.get("event") or data.get("action") or "").strip().upper()
             coin = str(data.get("coin") or data.get("symbol") or data.get("ticker") or "").strip()
-            side_raw = str(data.get("side") or data.get("direction") or "").strip().upper()
-            tp_raw = str(data.get("tp", ""))
-            sl_raw = str(data.get("sl", ""))
+            if not side_raw:
+                side_raw = str(data.get("side") or data.get("direction") or "").strip().upper()
+            if not reason:
+                reason = str(data.get("reason") or "").strip().upper()
+            if not tf:
+                tf = str(data.get("tf") or "").strip()
+            if tp_raw is None and "tp" in data:
+                tp_raw = str(data.get("tp", ""))
+            if sl_raw is None and "sl" in data:
+                sl_raw = str(data.get("sl", ""))
         except Exception:
             pass
-
-    if side_raw in ("LONG", "BUY"):
-        side = "LONG"
-    elif side_raw in ("SHORT", "SELL"):
-        side = "SHORT"
-    else:
-        raise ValueError(f"Invalid or missing SIDE in payload: {raw_text!r}")
 
     if not coin:
         raise ValueError(f"Missing COIN in payload: {raw_text!r}")
 
+    if event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
+        event = "EXIT"
+    elif event_raw in ("ENTRY", "OPEN", ""):
+        event = "ENTRY"
+    else:
+        raise ValueError(f"Unsupported EVENT {event_raw!r} in payload: {raw_text!r}")
+
+    if side_raw in ("LONG", "BUY"):
+        side: Optional[str] = "LONG"
+    elif side_raw in ("SHORT", "SELL"):
+        side = "SHORT"
+    elif event == "EXIT" and side_raw in ("", "UNKNOWN", "ANY", "ALL", "NONE"):
+        side = None
+    else:
+        raise ValueError(f"Invalid or missing SIDE in payload: {raw_text!r}")
+
+    if event == "EXIT":
+        return {
+            "event": "EXIT",
+            "coin": coin,
+            "side": side,
+            "reason": reason or "EXIT",
+            "tf": tf,
+        }
+
     try:
-        tp_val = float(re.sub(r"[^0-9.]", "", str(tp_raw)))
-        sl_val = float(re.sub(r"[^0-9.]", "", str(sl_raw)))
+        tp_val = _parse_optional_price(tp_raw)
+        sl_val = _parse_optional_price(sl_raw)
+        if tp_val is None or sl_val is None:
+            raise ValueError("Missing TP or SL")
     except Exception as exc:
         raise ValueError(f"Invalid TP/SL in payload: {raw_text!r}") from exc
 
     return {
+        "event": "ENTRY",
         "coin": coin,
         "side": side,
         "tp": tp_val,
         "sl": sl_val,
+        "reason": reason or "ENTRY",
+        "tf": tf,
     }
 
 
@@ -241,10 +288,21 @@ async def get_open_position_for_side(
     return None
 
 
+async def get_any_open_position(
+    client: httpx.AsyncClient,
+    inst_id: str,
+) -> Optional[tuple[str, dict]]:
+    for candidate_side in ("LONG", "SHORT"):
+        pos = await get_open_position_for_side(client, inst_id, candidate_side)
+        if pos is not None:
+            return candidate_side, pos
+    return None
+
+
 async def cancel_pending_algos_for_side(
     client: httpx.AsyncClient,
     inst_id: str,
-    pos_side: str,
+    pos_side: Optional[str],
 ) -> None:
     req_path = f"/api/v5/trade/orders-algo-pending?instType=SWAP&instId={inst_id}"
     r = await client.get(
@@ -257,12 +315,12 @@ async def cancel_pending_algos_for_side(
     if res.get("code") != "0":
         return
 
-    target_side = pos_side.lower()
+    target_side = pos_side.lower() if pos_side else None
     to_cancel = []
     for algo in res.get("data", []):
         algo_pos_side = str(algo.get("posSide") or "").lower()
         algo_id = algo.get("algoId")
-        if algo_id and (not algo_pos_side or algo_pos_side == target_side):
+        if algo_id and (target_side is None or not algo_pos_side or algo_pos_side == target_side):
             to_cancel.append({"algoId": str(algo_id), "instId": inst_id})
 
     if not to_cancel:
@@ -284,10 +342,10 @@ async def cancel_pending_algos_for_side(
                 print(f"[CANCEL ALGO WARN] {cres}")
 
 
-async def close_opposite_position(
+async def close_position_for_side(
     client: httpx.AsyncClient,
     inst_id: str,
-    opposite_side: str,
+    side: str,
     pos_row: dict,
 ) -> dict:
     contracts = abs(_safe_float(pos_row.get("pos"), 0.0))
@@ -298,7 +356,7 @@ async def close_opposite_position(
     body_obj = {
         "instId": inst_id,
         "mgnMode": "cross",
-        "posSide": "long" if opposite_side == "LONG" else "short",
+        "posSide": "long" if side == "LONG" else "short",
     }
     body_str = json.dumps(body_obj, separators=(",", ":"))
     r = await client.post(
@@ -310,7 +368,7 @@ async def close_opposite_position(
     r.raise_for_status()
     res = r.json()
     if res.get("code") != "0":
-        raise HTTPException(status_code=400, detail=f"Close opposite position failed: {res}")
+        raise HTTPException(status_code=400, detail=f"Close position failed: {res}")
     return res
 
 
@@ -543,12 +601,57 @@ async def webhook(request: Request):
 
     try:
         sig = parse_signal_payload(raw_text)
-        margin = get_margin_usdt()
         inst_id = normalize_inst_id(sig["coin"])
-        target_side = sig["side"]
-        opposite_side = "SHORT" if target_side == "LONG" else "LONG"
 
         async with httpx.AsyncClient() as client:
+            if sig["event"] == "EXIT":
+                target_side = sig["side"]
+                open_pos: Optional[dict] = None
+                resolved_side: Optional[str] = target_side
+
+                if target_side is not None:
+                    open_pos = await get_open_position_for_side(client, inst_id, target_side)
+                else:
+                    found = await get_any_open_position(client, inst_id)
+                    if found is not None:
+                        resolved_side, open_pos = found
+
+                await cancel_pending_algos_for_side(client, inst_id, resolved_side)
+
+                close_res: Optional[dict] = None
+                closed_now = False
+                if open_pos is not None and resolved_side is not None:
+                    close_res = await close_position_for_side(client, inst_id, resolved_side, open_pos)
+                    closed_now = True
+                    reason_label = sig.get("reason") or "EXIT"
+                    exit_msg = (
+                        f"⏱ Выход ({reason_label}): {resolved_side}\n"
+                        f"Монета: {inst_id}\n"
+                        f"Контрактов закрыто: {abs(_safe_float(open_pos.get('pos'), 0.0))}"
+                    )
+                    await send_tg_message(client, exit_msg)
+                else:
+                    print(f"[EXIT NOOP] No open position for {inst_id} side={target_side}")
+
+                try:
+                    await maybe_send_daily_report_kyiv(client)
+                except Exception as rep_exc:
+                    print(f"[DAILY REPORT ERROR] {type(rep_exc).__name__}: {rep_exc}")
+
+                return {
+                    "status": "ok",
+                    "event": "EXIT",
+                    "action": "closed" if closed_now else "noop_no_position",
+                    "instId": inst_id,
+                    "side": resolved_side,
+                    "reason": sig.get("reason"),
+                    "okx": close_res,
+                }
+
+            margin = get_margin_usdt()
+            target_side = sig["side"]
+            opposite_side = "SHORT" if target_side == "LONG" else "LONG"
+
             inst = await get_instrument_info(client, inst_id)
             price = await get_last_price(client, inst_id)
             tick_sz = inst.get("tickSz", "0.01")
@@ -583,7 +686,7 @@ async def webhook(request: Request):
 
             if is_reversal and existing_opposite is not None:
                 await cancel_pending_algos_for_side(client, inst_id, opposite_side)
-                await close_opposite_position(client, inst_id, opposite_side, existing_opposite)
+                await close_position_for_side(client, inst_id, opposite_side, existing_opposite)
             elif existing_same is not None:
                 await cancel_pending_algos_for_side(client, inst_id, target_side)
 
@@ -615,6 +718,7 @@ async def webhook(request: Request):
 
         return {
             "status": "ok",
+            "event": "ENTRY",
             "instId": inst_id,
             "side": target_side,
             "reversal": is_reversal,
