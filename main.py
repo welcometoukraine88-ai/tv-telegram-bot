@@ -30,7 +30,7 @@ okx_request_semaphore = asyncio.Semaphore(4)
 
 
 def get_margin_usdt() -> float:
-    val = float(os.getenv("MARGIN_USDT", "1"))
+    val = float(os.getenv("MARGIN_USDT", "2"))
     if val <= 0:
         raise ValueError("MARGIN_USDT must be > 0")
     return val
