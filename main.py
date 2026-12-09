@@ -23,6 +23,8 @@ OKX_PASSPHRASE = os.getenv("OKX_PASSPHRASE", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
+T1_SPLIT_RATIO = float(os.getenv("T1_SPLIT_RATIO", "0.5"))
+
 daily_report_lock = asyncio.Lock()
 last_daily_report_kyiv_date: Optional[str] = None
 recent_bot_entries_ms: list[int] = []
@@ -144,16 +146,83 @@ def _parse_optional_price(raw_val: object) -> Optional[float]:
     s = str(raw_val).strip()
     if not s or s.upper() in ("NA", "NONE", "NULL", "-"):
         return None
-    cleaned_num = re.sub(r"[^0-9.]", "", s)
-    if not cleaned_num or cleaned_num == ".":
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)", s)
+    if not m:
         return None
-    return float(cleaned_num)
+    return float(m.group(1))
+
+
+def _extract_field_value(text: str, field_name: str) -> Optional[float]:
+    m = re.search(rf"(?im)^\s*(?:[^\w\s]*\s*)?{re.escape(field_name)}\s*:\s*([0-9]+(?:\.[0-9]+)?)", text)
+    if m:
+        return float(m.group(1))
+    m2 = re.search(rf"(?i)\b{re.escape(field_name)}\s*:\s*([0-9]+(?:\.[0-9]+)?)", text)
+    if m2:
+        return float(m2.group(1))
+    return None
+
+
+def _extract_coin_tf(text: str) -> tuple[str, str]:
+    coin_match = re.search(r"([A-Za-z0-9._-]{2,30})\s*,\s*([A-Za-z0-9]+)\s*:", text)
+    if not coin_match:
+        raise ValueError(f"Cannot extract COIN/TF from alert: {text!r}")
+    return coin_match.group(1).strip(), coin_match.group(2).strip()
 
 
 def parse_signal_payload(raw_text: str) -> dict:
     cleaned = raw_text.strip().strip('"').strip("'").strip()
-    cleaned_flat = re.sub(r"[\r\n]+", " ", cleaned).strip()
 
+    # 1. Формат "T1 Reached for <Pattern> ... Long/Short" + "Entry: <price>"
+    if re.search(r"(?i)\bT1\s+Reached\b", cleaned):
+        coin, tf = _extract_coin_tf(cleaned)
+        after_t1 = re.split(r"(?i)\bT1\s+Reached\b", cleaned, maxsplit=1)[1]
+        side_match = re.search(r"(?i)\b(LONG|SHORT)\b", after_t1)
+        if not side_match:
+            raise ValueError(f"Missing LONG/SHORT direction after T1 Reached: {raw_text!r}")
+        side = side_match.group(1).upper()
+        entry_val = _extract_field_value(cleaned, "Entry")
+
+        return {
+            "event": "T1_REACHED",
+            "coin": coin,
+            "side": side,
+            "entry": entry_val,
+            "reason": "T1_REACHED",
+            "tf": tf,
+        }
+
+    # 2. Формат индикатора вида: "AVNTUSDT.P, 15: ... Trade Active: Gartley ... Short\nT1: ...\nEntry: ...\nT2: ...\nSL: ..."
+    if re.search(r"(?i)\bTrade\s+Active\s*:", cleaned):
+        coin, tf = _extract_coin_tf(cleaned)
+        after_trade_active = re.split(r"(?i)\bTrade\s+Active\s*:", cleaned, maxsplit=1)[1]
+        # Игнорируем название паттерна, ищем направление Long/Short после Trade Active:
+        side_match = re.search(r"(?i)\b(LONG|SHORT)\b", after_trade_active)
+        if not side_match:
+            raise ValueError(f"Missing LONG/SHORT direction after Trade Active: {raw_text!r}")
+        side = side_match.group(1).upper()
+
+        t1_val = _extract_field_value(cleaned, "T1")
+        t2_val = _extract_field_value(cleaned, "T2")
+        sl_val = _extract_field_value(cleaned, "SL")
+        entry_val = _extract_field_value(cleaned, "Entry")
+
+        if t1_val is None or t2_val is None or sl_val is None:
+            raise ValueError(f"Missing T1, T2 or SL in Trade Active alert: {raw_text!r}")
+
+        return {
+            "event": "ENTRY",
+            "coin": coin,
+            "side": side,
+            "t1": t1_val,
+            "t2": t2_val,
+            "sl": sl_val,
+            "entry_ref": entry_val,
+            "reason": "TRADE_ACTIVE",
+            "tf": tf,
+        }
+
+    # 3. Запасной разбор для pipe/KV/JSON payloads
+    cleaned_flat = re.sub(r"[\r\n]+", " ", cleaned).strip()
     parts = [p.strip() for p in cleaned_flat.split("|") if p.strip()]
     kv: dict[str, str] = {}
     for part in parts:
@@ -169,8 +238,10 @@ def parse_signal_payload(raw_text: str) -> dict:
     side_raw = (kv.get("SIDE") or kv.get("DIRECTION") or "").strip().upper()
     reason = (kv.get("REASON") or "").strip().upper()
     tf = (kv.get("TF") or "").strip()
-    tp_raw = kv.get("TP")
-    sl_raw = kv.get("SL")
+    t1_raw: object = kv.get("T1") or kv.get("TP1") or kv.get("TP")
+    t2_raw: object = kv.get("T2") or kv.get("TP2") or kv.get("T1") or kv.get("TP1") or kv.get("TP")
+    sl_raw: object = kv.get("SL")
+    entry_raw: object = kv.get("ENTRY")
 
     if not coin and cleaned.startswith("{"):
         try:
@@ -184,17 +255,19 @@ def parse_signal_payload(raw_text: str) -> dict:
                 reason = str(data.get("reason") or "").strip().upper()
             if not tf:
                 tf = str(data.get("tf") or "").strip()
-            if tp_raw is None and "tp" in data:
-                tp_raw = str(data.get("tp", ""))
-            if sl_raw is None and "sl" in data:
-                sl_raw = str(data.get("sl", ""))
+            t1_raw = data.get("t1", data.get("tp1", data.get("tp", t1_raw)))
+            t2_raw = data.get("t2", data.get("tp2", data.get("t1", data.get("tp", t2_raw))))
+            sl_raw = data.get("sl", sl_raw)
+            entry_raw = data.get("entry", entry_raw)
         except Exception:
             pass
 
     if not coin:
         raise ValueError(f"Missing COIN in payload: {raw_text!r}")
 
-    if event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
+    if event_raw in ("T1_REACHED", "T1", "BE", "BREAKEVEN"):
+        event = "T1_REACHED"
+    elif event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
         event = "EXIT"
     elif event_raw in ("ENTRY", "OPEN", ""):
         event = "ENTRY"
@@ -210,6 +283,16 @@ def parse_signal_payload(raw_text: str) -> dict:
     else:
         raise ValueError(f"Invalid or missing SIDE in payload: {raw_text!r}")
 
+    if event == "T1_REACHED":
+        return {
+            "event": "T1_REACHED",
+            "coin": coin,
+            "side": side,
+            "entry": _parse_optional_price(entry_raw),
+            "reason": reason or "T1_REACHED",
+            "tf": tf,
+        }
+
     if event == "EXIT":
         return {
             "event": "EXIT",
@@ -219,20 +302,22 @@ def parse_signal_payload(raw_text: str) -> dict:
             "tf": tf,
         }
 
-    try:
-        tp_val = _parse_optional_price(tp_raw)
-        sl_val = _parse_optional_price(sl_raw)
-        if tp_val is None or sl_val is None:
-            raise ValueError("Missing TP or SL")
-    except Exception as exc:
-        raise ValueError(f"Invalid TP/SL in payload: {raw_text!r}") from exc
+    t1_val = _parse_optional_price(t1_raw)
+    t2_val = _parse_optional_price(t2_raw)
+    sl_val = _parse_optional_price(sl_raw)
+    if t1_val is None or sl_val is None:
+        raise ValueError(f"Invalid T1/SL in payload: {raw_text!r}")
+    if t2_val is None:
+        t2_val = t1_val
 
     return {
         "event": "ENTRY",
         "coin": coin,
         "side": side,
-        "tp": tp_val,
+        "t1": t1_val,
+        "t2": t2_val,
         "sl": sl_val,
+        "entry_ref": _parse_optional_price(entry_raw),
         "reason": reason or "ENTRY",
         "tf": tf,
     }
@@ -250,6 +335,11 @@ def round_step_down(value: float, step: float, decimals: int) -> float:
         return value
     steps = math.floor((value + 1e-12) / step)
     return round(steps * step, decimals)
+
+
+def format_sz(contracts: float, lot_sz: float, lot_decimals: int) -> str:
+    val = round_step_down(contracts, lot_sz, lot_decimals)
+    return f"{val:.{lot_decimals}f}" if lot_decimals > 0 else str(int(round(val)))
 
 
 def format_by_tick(price: float, tick_str: str) -> str:
@@ -323,6 +413,42 @@ async def get_open_positions_map(
     return found
 
 
+async def cancel_pending_orders_for_side(
+    client: httpx.AsyncClient,
+    inst_id: str,
+    pos_side: Optional[str],
+) -> None:
+    req_path = f"/api/v5/trade/orders-pending?instType=SWAP&instId={inst_id}"
+    try:
+        res = await okx_request_json(client, "GET", req_path, private=True)
+    except Exception as exc:
+        print(f"[ORDERS PENDING WARN] {inst_id}: {type(exc).__name__}: {exc}")
+        return
+
+    if res.get("code") != "0":
+        return
+
+    target_side = pos_side.lower() if pos_side else None
+    to_cancel = []
+    for row in res.get("data", []):
+        ord_pos_side = str(row.get("posSide") or "").lower()
+        ord_id = row.get("ordId")
+        if ord_id and (target_side is None or not ord_pos_side or ord_pos_side == target_side):
+            to_cancel.append({"instId": inst_id, "ordId": str(ord_id)})
+
+    if not to_cancel:
+        return
+
+    cancel_path = "/api/v5/trade/cancel-batch-orders"
+    for chunk_start in range(0, len(to_cancel), 20):
+        chunk = to_cancel[chunk_start : chunk_start + 20]
+        body_str = json.dumps(chunk, separators=(",", ":"))
+        try:
+            await okx_request_json(client, "POST", cancel_path, body_str=body_str, private=True)
+        except Exception as exc:
+            print(f"[CANCEL ORDER EXC] {inst_id}: {type(exc).__name__}: {exc}")
+
+
 async def cancel_pending_algos_for_side(
     client: httpx.AsyncClient,
     inst_id: str,
@@ -385,13 +511,28 @@ async def close_position_for_side(
     return res
 
 
-async def place_cross_order_with_tpsl(
+def split_tp_quantities(
+    total_contracts: float,
+    lot_sz: float,
+    lot_decimals: int,
+    min_sz: float,
+    t1_ratio: float = 0.5,
+) -> tuple[float, float]:
+    clamped_ratio = min(max(t1_ratio, 0.05), 0.95)
+    raw_t1 = total_contracts * clamped_ratio
+    t1_qty = round_step_down(raw_t1, lot_sz, lot_decimals)
+    t2_qty = round(total_contracts - t1_qty, lot_decimals)
+
+    if t1_qty < min_sz or t2_qty < min_sz:
+        return round(total_contracts, lot_decimals), 0.0
+    return t1_qty, t2_qty
+
+
+async def place_cross_market_entry(
     client: httpx.AsyncClient,
     inst_id: str,
     side: str,
     sz_str: str,
-    tp_str: str,
-    sl_str: str,
 ) -> dict:
     req_path = "/api/v5/trade/order"
     body_obj = {
@@ -401,21 +542,63 @@ async def place_cross_order_with_tpsl(
         "posSide": "long" if side == "LONG" else "short",
         "ordType": "market",
         "sz": sz_str,
-        "attachAlgoOrds": [
-            {
-                "tpTriggerPx": tp_str,
-                "tpOrdPx": "-1",
-                "slTriggerPx": sl_str,
-                "slOrdPx": "-1",
-                "tpTriggerPxType": "last",
-                "slTriggerPxType": "last",
-            }
-        ],
     }
     body_str = json.dumps(body_obj, separators=(",", ":"))
     res = await okx_request_json(client, "POST", req_path, body_str=body_str, private=True)
     if res.get("code") != "0":
-        raise HTTPException(status_code=400, detail=f"Order failed: {res}")
+        raise HTTPException(status_code=400, detail=f"Entry order failed: {res}")
+    return res
+
+
+async def place_reduce_only_limit_tp(
+    client: httpx.AsyncClient,
+    inst_id: str,
+    side: str,
+    sz_str: str,
+    px_str: str,
+) -> dict:
+    req_path = "/api/v5/trade/order"
+    body_obj = {
+        "instId": inst_id,
+        "tdMode": "cross",
+        "side": "sell" if side == "LONG" else "buy",
+        "posSide": "long" if side == "LONG" else "short",
+        "ordType": "limit",
+        "px": px_str,
+        "sz": sz_str,
+        "reduceOnly": True,
+    }
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+    res = await okx_request_json(client, "POST", req_path, body_str=body_str, private=True)
+    if res.get("code") != "0":
+        raise HTTPException(status_code=400, detail=f"Limit TP failed ({px_str}): {res}")
+    return res
+
+
+async def place_full_position_sl(
+    client: httpx.AsyncClient,
+    inst_id: str,
+    side: str,
+    sz_str: str,
+    sl_str: str,
+) -> dict:
+    req_path = "/api/v5/trade/order-algo"
+    body_obj = {
+        "instId": inst_id,
+        "tdMode": "cross",
+        "side": "sell" if side == "LONG" else "buy",
+        "posSide": "long" if side == "LONG" else "short",
+        "ordType": "conditional",
+        "sz": sz_str,
+        "slTriggerPx": sl_str,
+        "slOrdPx": "-1",
+        "slTriggerPxType": "last",
+        "reduceOnly": True,
+    }
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+    res = await okx_request_json(client, "POST", req_path, body_str=body_str, private=True)
+    if res.get("code") != "0":
+        raise HTTPException(status_code=400, detail=f"SL algo failed ({sl_str}): {res}")
     return res
 
 
@@ -592,6 +775,69 @@ async def webhook(request: Request):
         inst_id = normalize_inst_id(sig["coin"])
 
         async with httpx.AsyncClient() as client:
+            if sig["event"] == "T1_REACHED":
+                target_side = sig["side"]
+                positions_map = await get_open_positions_map(client, inst_id)
+                open_pos = positions_map.get(target_side) if target_side else None
+
+                if open_pos is None:
+                    print(f"[T1_REACHED NOOP] No open position for {inst_id} side={target_side}")
+                    return {
+                        "status": "ok",
+                        "event": "T1_REACHED",
+                        "action": "noop_no_position",
+                        "instId": inst_id,
+                        "side": target_side,
+                    }
+
+                inst = await get_instrument_info(client, inst_id)
+                tick_sz = inst.get("tickSz", "0.01")
+                lot_sz = float(inst.get("lotSz", "1"))
+                lot_decimals = decimals_from_step(str(lot_sz))
+
+                raw_pos_sz = abs(_safe_float(open_pos.get("pos"), 0.0))
+                pos_sz_str = format_sz(raw_pos_sz, lot_sz, lot_decimals)
+
+                be_price = sig.get("entry")
+                if be_price is None or be_price <= 0:
+                    be_price = _safe_float(open_pos.get("avgPx"), 0.0)
+                if be_price <= 0:
+                    raise HTTPException(status_code=400, detail=f"Missing Entry price for T1_REACHED on {inst_id}")
+
+                be_sl_str = format_by_tick(be_price, tick_sz)
+
+                await cancel_pending_algos_for_side(client, inst_id, target_side)
+                sl_res = await place_full_position_sl(
+                    client=client,
+                    inst_id=inst_id,
+                    side=target_side,
+                    sz_str=pos_sz_str,
+                    sl_str=be_sl_str,
+                )
+
+                be_msg = (
+                    f"🛡 T1 Reached -> Стоп в безубыток ({target_side})\n"
+                    f"Монета: {inst_id}\n"
+                    f"Новый SL (Entry): {be_sl_str} | Объём: {pos_sz_str}"
+                )
+                await send_tg_message(client, be_msg)
+
+                try:
+                    await maybe_send_daily_report_kyiv(client)
+                except Exception as rep_exc:
+                    print(f"[DAILY REPORT ERROR] {type(rep_exc).__name__}: {rep_exc}")
+
+                return {
+                    "status": "ok",
+                    "event": "T1_REACHED",
+                    "action": "sl_moved_to_entry",
+                    "instId": inst_id,
+                    "side": target_side,
+                    "contracts": pos_sz_str,
+                    "new_sl": be_sl_str,
+                    "okx": {"sl": sl_res},
+                }
+
             if sig["event"] == "EXIT":
                 target_side = sig["side"]
                 positions_map = await get_open_positions_map(client, inst_id)
@@ -604,6 +850,7 @@ async def webhook(request: Request):
                 elif positions_map:
                     resolved_side, open_pos = next(iter(positions_map.items()))
 
+                await cancel_pending_orders_for_side(client, inst_id, resolved_side)
                 await cancel_pending_algos_for_side(client, inst_id, resolved_side)
 
                 close_res: Optional[dict] = None
@@ -655,16 +902,28 @@ async def webhook(request: Request):
             lot_decimals = decimals_from_step(str(lot_sz))
             notional_usdt = margin * applied_lev
             raw_contracts = notional_usdt / (price * ct_val)
-            contracts = round_step_down(raw_contracts, lot_sz, lot_decimals)
+            total_contracts = round_step_down(raw_contracts, lot_sz, lot_decimals)
 
-            if contracts < min_sz:
+            if total_contracts < min_sz:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Size {contracts} < minSz {min_sz} for {inst_id}",
+                    detail=f"Size {total_contracts} < minSz {min_sz} for {inst_id}",
                 )
 
-            sz_str = f"{contracts:.{lot_decimals}f}" if lot_decimals > 0 else str(int(contracts))
-            tp_str = format_by_tick(sig["tp"], tick_sz)
+            t1_qty, t2_qty = split_tp_quantities(
+                total_contracts=total_contracts,
+                lot_sz=lot_sz,
+                lot_decimals=lot_decimals,
+                min_sz=min_sz,
+                t1_ratio=T1_SPLIT_RATIO,
+            )
+
+            sz_total_str = format_sz(total_contracts, lot_sz, lot_decimals)
+            sz_t1_str = format_sz(t1_qty, lot_sz, lot_decimals)
+            sz_t2_str = format_sz(t2_qty, lot_sz, lot_decimals)
+
+            t1_str = format_by_tick(sig["t1"], tick_sz)
+            t2_str = format_by_tick(sig["t2"], tick_sz)
             sl_str = format_by_tick(sig["sl"], tick_sz)
 
             positions_map = await get_open_positions_map(client, inst_id)
@@ -674,17 +933,43 @@ async def webhook(request: Request):
             is_reversal = existing_opposite is not None
 
             if is_reversal and existing_opposite is not None:
+                await cancel_pending_orders_for_side(client, inst_id, opposite_side)
                 await cancel_pending_algos_for_side(client, inst_id, opposite_side)
                 await close_position_for_side(client, inst_id, opposite_side, existing_opposite)
             elif existing_same is not None:
+                await cancel_pending_orders_for_side(client, inst_id, target_side)
                 await cancel_pending_algos_for_side(client, inst_id, target_side)
 
-            order_res = await place_cross_order_with_tpsl(
+            entry_res = await place_cross_market_entry(
                 client=client,
                 inst_id=inst_id,
                 side=target_side,
-                sz_str=sz_str,
-                tp_str=tp_str,
+                sz_str=sz_total_str,
+            )
+
+            tp1_res = await place_reduce_only_limit_tp(
+                client=client,
+                inst_id=inst_id,
+                side=target_side,
+                sz_str=sz_t1_str,
+                px_str=t1_str,
+            )
+
+            tp2_res: Optional[dict] = None
+            if t2_qty > 0:
+                tp2_res = await place_reduce_only_limit_tp(
+                    client=client,
+                    inst_id=inst_id,
+                    side=target_side,
+                    sz_str=sz_t2_str,
+                    px_str=t2_str,
+                )
+
+            sl_res = await place_full_position_sl(
+                client=client,
+                inst_id=inst_id,
+                side=target_side,
+                sz_str=sz_total_str,
                 sl_str=sl_str,
             )
 
@@ -692,11 +977,17 @@ async def webhook(request: Request):
 
             dot = "🟢" if target_side == "LONG" else "🔴"
             header = f"{dot} Вход: {target_side} | 🔄 ПЕРЕВОРОТ" if is_reversal else f"{dot} Вход: {target_side}"
+            tp_line = (
+                f"T1 ({sz_t1_str}): {t1_str} | T2 ({sz_t2_str}): {t2_str}"
+                if t2_qty > 0
+                else f"T1/Full ({sz_t1_str}): {t1_str}"
+            )
             open_msg = (
                 f"{header}\n"
                 f"Монета: {inst_id}\n"
-                f"Маржа: {margin:.2f} USDT | Плечо: {applied_lev}x\n"
-                f"Вход: {entry_str} | TP: {tp_str} | SL: {sl_str}"
+                f"Маржа: {margin:.2f} USDT | Плечо: {applied_lev}x | Всего: {sz_total_str}\n"
+                f"Вход: {entry_str} | SL ({sz_total_str}): {sl_str}\n"
+                f"{tp_line}"
             )
             await send_tg_message(client, open_msg)
 
@@ -714,10 +1005,18 @@ async def webhook(request: Request):
             "entry": entry_str,
             "margin_usdt": margin,
             "leverage": applied_lev,
-            "contracts": sz_str,
-            "tp": tp_str,
+            "contracts_total": sz_total_str,
+            "contracts_t1": sz_t1_str,
+            "contracts_t2": sz_t2_str if t2_qty > 0 else "0",
+            "t1": t1_str,
+            "t2": t2_str if t2_qty > 0 else t1_str,
             "sl": sl_str,
-            "okx": order_res,
+            "okx": {
+                "entry": entry_res,
+                "tp1": tp1_res,
+                "tp2": tp2_res,
+                "sl": sl_res,
+            },
         }
     except HTTPException as exc:
         print(f"[WEBHOOK ERROR] {exc.status_code} {exc.detail}")
