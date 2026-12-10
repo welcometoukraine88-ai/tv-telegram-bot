@@ -153,19 +153,16 @@ def _parse_optional_price(raw_val: object) -> Optional[float]:
 
 
 def _extract_field_value(text: str, field_name: str) -> Optional[float]:
-    m = re.search(rf"(?im)^\s*(?:[^\w\s]*\s*)?{re.escape(field_name)}\s*:\s*([0-9]+(?:\.[0-9]+)?)", text)
+    m = re.search(rf"(?im)(?:^|\s|[^\w]){re.escape(field_name)}\s*:\s*([0-9]+(?:\.[0-9]+)?)", text)
     if m:
         return float(m.group(1))
-    m2 = re.search(rf"(?i)\b{re.escape(field_name)}\s*:\s*([0-9]+(?:\.[0-9]+)?)", text)
-    if m2:
-        return float(m2.group(1))
     return None
 
 
-def _extract_coin_tf(text: str) -> tuple[str, str]:
-    coin_match = re.search(r"([A-Za-z0-9._-]{2,30})\s*,\s*([A-Za-z0-9]+)\s*:", text)
+def _try_extract_coin_tf(text: str) -> tuple[Optional[str], str]:
+    coin_match = re.search(r"(?:^|[\"'\s])([A-Za-z0-9._-]{2,30})\s*,\s*([A-Za-z0-9]+)\s*:", text)
     if not coin_match:
-        raise ValueError(f"Cannot extract COIN/TF from alert: {text!r}")
+        return None, ""
     return coin_match.group(1).strip(), coin_match.group(2).strip()
 
 
@@ -174,7 +171,9 @@ def parse_signal_payload(raw_text: str) -> dict:
 
     # 1. Формат "T1 Reached for <Pattern> ... Long/Short" + "Entry: <price>"
     if re.search(r"(?i)\bT1\s+Reached\b", cleaned):
-        coin, tf = _extract_coin_tf(cleaned)
+        coin, tf = _try_extract_coin_tf(cleaned)
+        if not coin:
+            raise ValueError(f"Missing COIN in T1 Reached alert: {raw_text!r}")
         after_t1 = re.split(r"(?i)\bT1\s+Reached\b", cleaned, maxsplit=1)[1]
         side_match = re.search(r"(?i)\b(LONG|SHORT)\b", after_t1)
         if not side_match:
@@ -193,9 +192,10 @@ def parse_signal_payload(raw_text: str) -> dict:
 
     # 2. Формат индикатора вида: "AVNTUSDT.P, 15: ... Trade Active: Gartley ... Short\nT1: ...\nEntry: ...\nT2: ...\nSL: ..."
     if re.search(r"(?i)\bTrade\s+Active\s*:", cleaned):
-        coin, tf = _extract_coin_tf(cleaned)
+        coin, tf = _try_extract_coin_tf(cleaned)
+        if not coin:
+            raise ValueError(f"Missing COIN in Trade Active alert: {raw_text!r}")
         after_trade_active = re.split(r"(?i)\bTrade\s+Active\s*:", cleaned, maxsplit=1)[1]
-        # Игнорируем название паттерна, ищем направление Long/Short после Trade Active:
         side_match = re.search(r"(?i)\b(LONG|SHORT)\b", after_trade_active)
         if not side_match:
             raise ValueError(f"Missing LONG/SHORT direction after Trade Active: {raw_text!r}")
@@ -263,14 +263,31 @@ def parse_signal_payload(raw_text: str) -> dict:
             pass
 
     if not coin:
+        extracted_coin, extracted_tf = _try_extract_coin_tf(cleaned)
+        if extracted_coin:
+            return {
+                "event": "IGNORE",
+                "coin": extracted_coin,
+                "side": None,
+                "reason": "NON_ACTION_ALERT",
+                "tf": extracted_tf,
+            }
         raise ValueError(f"Missing COIN in payload: {raw_text!r}")
 
     if event_raw in ("T1_REACHED", "T1", "BE", "BREAKEVEN"):
         event = "T1_REACHED"
     elif event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
         event = "EXIT"
-    elif event_raw in ("ENTRY", "OPEN", ""):
+    elif event_raw in ("ENTRY", "OPEN"):
         event = "ENTRY"
+    elif event_raw == "":
+        return {
+            "event": "IGNORE",
+            "coin": coin,
+            "side": None,
+            "reason": "NON_ACTION_ALERT",
+            "tf": tf,
+        }
     else:
         raise ValueError(f"Unsupported EVENT {event_raw!r} in payload: {raw_text!r}")
 
@@ -454,24 +471,26 @@ async def cancel_pending_algos_for_side(
     inst_id: str,
     pos_side: Optional[str],
 ) -> None:
-    req_path = f"/api/v5/trade/orders-algo-pending?instType=SWAP&instId={inst_id}"
-    try:
-        res = await okx_request_json(client, "GET", req_path, private=True)
-    except Exception as exc:
-        print(f"[ALGO PENDING WARN] {inst_id}: {type(exc).__name__}: {exc}")
-        return
-
-    if res.get("code") != "0":
-        print(f"[ALGO PENDING CODE WARN] {inst_id}: {res}")
-        return
-
-    target_side = pos_side.lower() if pos_side else None
     to_cancel = []
-    for algo in res.get("data", []):
-        algo_pos_side = str(algo.get("posSide") or "").lower()
-        algo_id = algo.get("algoId")
-        if algo_id and (target_side is None or not algo_pos_side or algo_pos_side == target_side):
-            to_cancel.append({"algoId": str(algo_id), "instId": inst_id})
+    target_side = pos_side.lower() if pos_side else None
+
+    for ord_type in ("conditional", "trigger", "oco"):
+        req_path = f"/api/v5/trade/orders-algo-pending?instType=SWAP&ordType={ord_type}&instId={inst_id}"
+        try:
+            res = await okx_request_json(client, "GET", req_path, private=True)
+        except Exception as exc:
+            print(f"[ALGO PENDING WARN] {inst_id} ({ord_type}): {type(exc).__name__}: {exc}")
+            continue
+
+        if res.get("code") != "0":
+            print(f"[ALGO PENDING CODE WARN] {inst_id} ({ord_type}): {res}")
+            continue
+
+        for algo in res.get("data", []):
+            algo_pos_side = str(algo.get("posSide") or "").lower()
+            algo_id = algo.get("algoId")
+            if algo_id and (target_side is None or not algo_pos_side or algo_pos_side == target_side):
+                to_cancel.append({"algoId": str(algo_id), "instId": inst_id})
 
     if not to_cancel:
         return
@@ -775,6 +794,18 @@ async def webhook(request: Request):
         inst_id = normalize_inst_id(sig["coin"])
 
         async with httpx.AsyncClient() as client:
+            if sig["event"] == "IGNORE":
+                print(f"[WEBHOOK IGNORE] {inst_id} reason={sig.get('reason')}")
+                try:
+                    await maybe_send_daily_report_kyiv(client)
+                except Exception as rep_exc:
+                    print(f"[DAILY REPORT ERROR] {type(rep_exc).__name__}: {rep_exc}")
+                return {
+                    "status": "ignored",
+                    "instId": inst_id,
+                    "reason": sig.get("reason"),
+                }
+
             if sig["event"] == "T1_REACHED":
                 target_side = sig["side"]
                 positions_map = await get_open_positions_map(client, inst_id)
