@@ -23,8 +23,6 @@ OKX_PASSPHRASE = os.getenv("OKX_PASSPHRASE", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-T1_SPLIT_RATIO = float(os.getenv("T1_SPLIT_RATIO", "0.5"))
-
 daily_report_lock = asyncio.Lock()
 last_daily_report_kyiv_date: Optional[str] = None
 recent_bot_entries_ms: list[int] = []
@@ -169,7 +167,60 @@ def _try_extract_coin_tf(text: str) -> tuple[Optional[str], str]:
 def parse_signal_payload(raw_text: str) -> dict:
     cleaned = raw_text.strip().strip('"').strip("'").strip()
 
-    # 1. Формат "T1 Reached for <Pattern> ... Long/Short" + "Entry: <price>"
+    # Прямой JSON-формат индикатора: {"symbol":"...","side":"LONG","tp":...,"sl":...}
+    if cleaned.startswith("{"):
+        data = json.loads(cleaned)
+        coin = str(data.get("coin") or data.get("symbol") or data.get("ticker") or "").strip()
+        if not coin:
+            raise ValueError(f"Missing symbol/coin in JSON payload: {raw_text!r}")
+
+        event_raw = str(data.get("event") or data.get("action") or "").strip().upper()
+        if not event_raw and ("tp" in data or "sl" in data or "side" in data):
+            event_raw = "ENTRY"
+
+        if event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
+            event = "EXIT"
+        elif event_raw in ("ENTRY", "OPEN", "SPRING"):
+            event = "ENTRY"
+        else:
+            raise ValueError(f"Unsupported event {event_raw!r} in JSON payload: {raw_text!r}")
+
+        side_raw = str(data.get("side") or data.get("direction") or "").strip().upper()
+        if side_raw in ("LONG", "BUY"):
+            side: Optional[str] = "LONG"
+        elif side_raw in ("SHORT", "SELL"):
+            side = "SHORT"
+        elif event == "EXIT" and side_raw in ("", "UNKNOWN", "ANY", "ALL", "NONE"):
+            side = None
+        else:
+            raise ValueError(f"Invalid or missing side in JSON payload: {raw_text!r}")
+
+        if event == "EXIT":
+            return {
+                "event": "EXIT",
+                "coin": coin,
+                "side": side,
+                "reason": str(data.get("reason") or "EXIT").strip().upper(),
+                "tf": str(data.get("tf") or "").strip(),
+            }
+
+        tp_val = _parse_optional_price(data.get("tp", data.get("t1", data.get("tp1"))))
+        sl_val = _parse_optional_price(data.get("sl"))
+        if tp_val is None or sl_val is None:
+            raise ValueError(f"Missing tp or sl in JSON payload: {raw_text!r}")
+
+        return {
+            "event": "ENTRY",
+            "coin": coin,
+            "side": side,
+            "tp": tp_val,
+            "sl": sl_val,
+            "entry_ref": _parse_optional_price(data.get("entry")),
+            "reason": str(data.get("reason") or event_raw or "ENTRY").strip().upper(),
+            "tf": str(data.get("tf") or "").strip(),
+        }
+
+    # Формат "T1 Reached for <Pattern> ... Long/Short" + "Entry: <price>"
     if re.search(r"(?i)\bT1\s+Reached\b", cleaned):
         coin, tf = _try_extract_coin_tf(cleaned)
         if not coin:
@@ -190,38 +241,7 @@ def parse_signal_payload(raw_text: str) -> dict:
             "tf": tf,
         }
 
-    # 2. Формат индикатора вида: "AVNTUSDT.P, 15: ... Trade Active: Gartley ... Short\nT1: ...\nEntry: ...\nT2: ...\nSL: ..."
-    if re.search(r"(?i)\bTrade\s+Active\s*:", cleaned):
-        coin, tf = _try_extract_coin_tf(cleaned)
-        if not coin:
-            raise ValueError(f"Missing COIN in Trade Active alert: {raw_text!r}")
-        after_trade_active = re.split(r"(?i)\bTrade\s+Active\s*:", cleaned, maxsplit=1)[1]
-        side_match = re.search(r"(?i)\b(LONG|SHORT)\b", after_trade_active)
-        if not side_match:
-            raise ValueError(f"Missing LONG/SHORT direction after Trade Active: {raw_text!r}")
-        side = side_match.group(1).upper()
-
-        t1_val = _extract_field_value(cleaned, "T1")
-        t2_val = _extract_field_value(cleaned, "T2")
-        sl_val = _extract_field_value(cleaned, "SL")
-        entry_val = _extract_field_value(cleaned, "Entry")
-
-        if t1_val is None or t2_val is None or sl_val is None:
-            raise ValueError(f"Missing T1, T2 or SL in Trade Active alert: {raw_text!r}")
-
-        return {
-            "event": "ENTRY",
-            "coin": coin,
-            "side": side,
-            "t1": t1_val,
-            "t2": t2_val,
-            "sl": sl_val,
-            "entry_ref": entry_val,
-            "reason": "TRADE_ACTIVE",
-            "tf": tf,
-        }
-
-    # 3. Запасной разбор для pipe/KV/JSON payloads
+    # Запасной разбор для pipe/KV payloads
     cleaned_flat = re.sub(r"[\r\n]+", " ", cleaned).strip()
     parts = [p.strip() for p in cleaned_flat.split("|") if p.strip()]
     kv: dict[str, str] = {}
@@ -238,29 +258,9 @@ def parse_signal_payload(raw_text: str) -> dict:
     side_raw = (kv.get("SIDE") or kv.get("DIRECTION") or "").strip().upper()
     reason = (kv.get("REASON") or "").strip().upper()
     tf = (kv.get("TF") or "").strip()
-    t1_raw: object = kv.get("T1") or kv.get("TP1") or kv.get("TP")
-    t2_raw: object = kv.get("T2") or kv.get("TP2") or kv.get("T1") or kv.get("TP1") or kv.get("TP")
+    tp_raw: object = kv.get("TP") or kv.get("T1") or kv.get("TP1")
     sl_raw: object = kv.get("SL")
     entry_raw: object = kv.get("ENTRY")
-
-    if not coin and cleaned.startswith("{"):
-        try:
-            data = json.loads(cleaned)
-            if not event_raw:
-                event_raw = str(data.get("event") or data.get("action") or "").strip().upper()
-            coin = str(data.get("coin") or data.get("symbol") or data.get("ticker") or "").strip()
-            if not side_raw:
-                side_raw = str(data.get("side") or data.get("direction") or "").strip().upper()
-            if not reason:
-                reason = str(data.get("reason") or "").strip().upper()
-            if not tf:
-                tf = str(data.get("tf") or "").strip()
-            t1_raw = data.get("t1", data.get("tp1", data.get("tp", t1_raw)))
-            t2_raw = data.get("t2", data.get("tp2", data.get("t1", data.get("tp", t2_raw))))
-            sl_raw = data.get("sl", sl_raw)
-            entry_raw = data.get("entry", entry_raw)
-        except Exception:
-            pass
 
     if not coin:
         extracted_coin, extracted_tf = _try_extract_coin_tf(cleaned)
@@ -274,11 +274,9 @@ def parse_signal_payload(raw_text: str) -> dict:
             }
         raise ValueError(f"Missing COIN in payload: {raw_text!r}")
 
-    if event_raw in ("T1_REACHED", "T1", "BE", "BREAKEVEN"):
-        event = "T1_REACHED"
-    elif event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
+    if event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
         event = "EXIT"
-    elif event_raw in ("ENTRY", "OPEN"):
+    elif event_raw in ("ENTRY", "OPEN", "SPRING"):
         event = "ENTRY"
     elif event_raw == "":
         return {
@@ -292,23 +290,13 @@ def parse_signal_payload(raw_text: str) -> dict:
         raise ValueError(f"Unsupported EVENT {event_raw!r} in payload: {raw_text!r}")
 
     if side_raw in ("LONG", "BUY"):
-        side: Optional[str] = "LONG"
+        side = "LONG"
     elif side_raw in ("SHORT", "SELL"):
         side = "SHORT"
     elif event == "EXIT" and side_raw in ("", "UNKNOWN", "ANY", "ALL", "NONE"):
         side = None
     else:
         raise ValueError(f"Invalid or missing SIDE in payload: {raw_text!r}")
-
-    if event == "T1_REACHED":
-        return {
-            "event": "T1_REACHED",
-            "coin": coin,
-            "side": side,
-            "entry": _parse_optional_price(entry_raw),
-            "reason": reason or "T1_REACHED",
-            "tf": tf,
-        }
 
     if event == "EXIT":
         return {
@@ -319,23 +307,19 @@ def parse_signal_payload(raw_text: str) -> dict:
             "tf": tf,
         }
 
-    t1_val = _parse_optional_price(t1_raw)
-    t2_val = _parse_optional_price(t2_raw)
+    tp_val = _parse_optional_price(tp_raw)
     sl_val = _parse_optional_price(sl_raw)
-    if t1_val is None or sl_val is None:
-        raise ValueError(f"Invalid T1/SL in payload: {raw_text!r}")
-    if t2_val is None:
-        t2_val = t1_val
+    if tp_val is None or sl_val is None:
+        raise ValueError(f"Invalid TP/SL in payload: {raw_text!r}")
 
     return {
         "event": "ENTRY",
         "coin": coin,
         "side": side,
-        "t1": t1_val,
-        "t2": t2_val,
+        "tp": tp_val,
         "sl": sl_val,
         "entry_ref": _parse_optional_price(entry_raw),
-        "reason": reason or "ENTRY",
+        "reason": reason or event_raw or "ENTRY",
         "tf": tf,
     }
 
@@ -528,23 +512,6 @@ async def close_position_for_side(
     if res.get("code") != "0":
         raise HTTPException(status_code=400, detail=f"Close position failed: {res}")
     return res
-
-
-def split_tp_quantities(
-    total_contracts: float,
-    lot_sz: float,
-    lot_decimals: int,
-    min_sz: float,
-    t1_ratio: float = 0.5,
-) -> tuple[float, float]:
-    clamped_ratio = min(max(t1_ratio, 0.05), 0.95)
-    raw_t1 = total_contracts * clamped_ratio
-    t1_qty = round_step_down(raw_t1, lot_sz, lot_decimals)
-    t2_qty = round(total_contracts - t1_qty, lot_decimals)
-
-    if t1_qty < min_sz or t2_qty < min_sz:
-        return round(total_contracts, lot_decimals), 0.0
-    return t1_qty, t2_qty
 
 
 async def place_cross_market_entry(
@@ -941,20 +908,8 @@ async def webhook(request: Request):
                     detail=f"Size {total_contracts} < minSz {min_sz} for {inst_id}",
                 )
 
-            t1_qty, t2_qty = split_tp_quantities(
-                total_contracts=total_contracts,
-                lot_sz=lot_sz,
-                lot_decimals=lot_decimals,
-                min_sz=min_sz,
-                t1_ratio=T1_SPLIT_RATIO,
-            )
-
             sz_total_str = format_sz(total_contracts, lot_sz, lot_decimals)
-            sz_t1_str = format_sz(t1_qty, lot_sz, lot_decimals)
-            sz_t2_str = format_sz(t2_qty, lot_sz, lot_decimals)
-
-            t1_str = format_by_tick(sig["t1"], tick_sz)
-            t2_str = format_by_tick(sig["t2"], tick_sz)
+            tp_str = format_by_tick(sig["tp"], tick_sz)
             sl_str = format_by_tick(sig["sl"], tick_sz)
 
             positions_map = await get_open_positions_map(client, inst_id)
@@ -978,23 +933,13 @@ async def webhook(request: Request):
                 sz_str=sz_total_str,
             )
 
-            tp1_res = await place_reduce_only_limit_tp(
+            tp_res = await place_reduce_only_limit_tp(
                 client=client,
                 inst_id=inst_id,
                 side=target_side,
-                sz_str=sz_t1_str,
-                px_str=t1_str,
+                sz_str=sz_total_str,
+                px_str=tp_str,
             )
-
-            tp2_res: Optional[dict] = None
-            if t2_qty > 0:
-                tp2_res = await place_reduce_only_limit_tp(
-                    client=client,
-                    inst_id=inst_id,
-                    side=target_side,
-                    sz_str=sz_t2_str,
-                    px_str=t2_str,
-                )
 
             sl_res = await place_full_position_sl(
                 client=client,
@@ -1008,17 +953,11 @@ async def webhook(request: Request):
 
             dot = "🟢" if target_side == "LONG" else "🔴"
             header = f"{dot} Вход: {target_side} | 🔄 ПЕРЕВОРОТ" if is_reversal else f"{dot} Вход: {target_side}"
-            tp_line = (
-                f"T1 ({sz_t1_str}): {t1_str} | T2 ({sz_t2_str}): {t2_str}"
-                if t2_qty > 0
-                else f"T1/Full ({sz_t1_str}): {t1_str}"
-            )
             open_msg = (
                 f"{header}\n"
                 f"Монета: {inst_id}\n"
                 f"Маржа: {margin:.2f} USDT | Плечо: {applied_lev}x | Всего: {sz_total_str}\n"
-                f"Вход: {entry_str} | SL ({sz_total_str}): {sl_str}\n"
-                f"{tp_line}"
+                f"Вход: {entry_str} | SL: {sl_str} | TP: {tp_str}"
             )
             await send_tg_message(client, open_msg)
 
@@ -1036,16 +975,12 @@ async def webhook(request: Request):
             "entry": entry_str,
             "margin_usdt": margin,
             "leverage": applied_lev,
-            "contracts_total": sz_total_str,
-            "contracts_t1": sz_t1_str,
-            "contracts_t2": sz_t2_str if t2_qty > 0 else "0",
-            "t1": t1_str,
-            "t2": t2_str if t2_qty > 0 else t1_str,
+            "contracts": sz_total_str,
+            "tp": tp_str,
             "sl": sl_str,
             "okx": {
                 "entry": entry_res,
-                "tp1": tp1_res,
-                "tp2": tp2_res,
+                "tp": tp_res,
                 "sl": sl_res,
             },
         }
