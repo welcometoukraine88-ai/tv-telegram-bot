@@ -167,7 +167,7 @@ def _try_extract_coin_tf(text: str) -> tuple[Optional[str], str]:
 def parse_signal_payload(raw_text: str) -> dict:
     cleaned = raw_text.strip().strip('"').strip("'").strip()
 
-    # Прямой JSON-формат индикатора: {"symbol":"...","side":"LONG","tp":...,"sl":...}
+    # Прямой JSON-формат индикатора: {"symbol":"...","event":"ENTRY","side":"SHORT","tp":...}
     if cleaned.startswith("{"):
         data = json.loads(cleaned)
         coin = str(data.get("coin") or data.get("symbol") or data.get("ticker") or "").strip()
@@ -180,7 +180,7 @@ def parse_signal_payload(raw_text: str) -> dict:
 
         if event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
             event = "EXIT"
-        elif event_raw in ("ENTRY", "OPEN", "SPRING"):
+        elif event_raw in ("ENTRY", "OPEN", "SPRING", "UTAD"):
             event = "ENTRY"
         else:
             raise ValueError(f"Unsupported event {event_raw!r} in JSON payload: {raw_text!r}")
@@ -206,8 +206,8 @@ def parse_signal_payload(raw_text: str) -> dict:
 
         tp_val = _parse_optional_price(data.get("tp", data.get("t1", data.get("tp1"))))
         sl_val = _parse_optional_price(data.get("sl"))
-        if tp_val is None or sl_val is None:
-            raise ValueError(f"Missing tp or sl in JSON payload: {raw_text!r}")
+        if tp_val is None:
+            raise ValueError(f"Missing tp in JSON payload: {raw_text!r}")
 
         return {
             "event": "ENTRY",
@@ -276,7 +276,7 @@ def parse_signal_payload(raw_text: str) -> dict:
 
     if event_raw in ("EXIT", "CLOSE", "TIME_EXIT", "MAX_HOLD"):
         event = "EXIT"
-    elif event_raw in ("ENTRY", "OPEN", "SPRING"):
+    elif event_raw in ("ENTRY", "OPEN", "SPRING", "UTAD"):
         event = "ENTRY"
     elif event_raw == "":
         return {
@@ -309,8 +309,8 @@ def parse_signal_payload(raw_text: str) -> dict:
 
     tp_val = _parse_optional_price(tp_raw)
     sl_val = _parse_optional_price(sl_raw)
-    if tp_val is None or sl_val is None:
-        raise ValueError(f"Invalid TP/SL in payload: {raw_text!r}")
+    if tp_val is None:
+        raise ValueError(f"Invalid TP in payload: {raw_text!r}")
 
     return {
         "event": "ENTRY",
@@ -910,7 +910,7 @@ async def webhook(request: Request):
 
             sz_total_str = format_sz(total_contracts, lot_sz, lot_decimals)
             tp_str = format_by_tick(sig["tp"], tick_sz)
-            sl_str = format_by_tick(sig["sl"], tick_sz)
+            sl_str = format_by_tick(sig["sl"], tick_sz) if sig.get("sl") is not None else None
 
             positions_map = await get_open_positions_map(client, inst_id)
             existing_same = positions_map.get(target_side)
@@ -941,23 +941,26 @@ async def webhook(request: Request):
                 px_str=tp_str,
             )
 
-            sl_res = await place_full_position_sl(
-                client=client,
-                inst_id=inst_id,
-                side=target_side,
-                sz_str=sz_total_str,
-                sl_str=sl_str,
-            )
+            sl_res: Optional[dict] = None
+            if sl_str is not None:
+                sl_res = await place_full_position_sl(
+                    client=client,
+                    inst_id=inst_id,
+                    side=target_side,
+                    sz_str=sz_total_str,
+                    sl_str=sl_str,
+                )
 
             recent_bot_entries_ms.append(int(datetime.now(timezone.utc).timestamp() * 1000))
 
             dot = "🟢" if target_side == "LONG" else "🔴"
             header = f"{dot} Вход: {target_side} | 🔄 ПЕРЕВОРОТ" if is_reversal else f"{dot} Вход: {target_side}"
+            sl_part = f"SL: {sl_str} | " if sl_str is not None else "SL: сигнал EXIT | "
             open_msg = (
                 f"{header}\n"
                 f"Монета: {inst_id}\n"
                 f"Маржа: {margin:.2f} USDT | Плечо: {applied_lev}x | Всего: {sz_total_str}\n"
-                f"Вход: {entry_str} | SL: {sl_str} | TP: {tp_str}"
+                f"Вход: {entry_str} | {sl_part}TP: {tp_str}"
             )
             await send_tg_message(client, open_msg)
 
